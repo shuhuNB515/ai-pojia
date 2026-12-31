@@ -51,29 +51,44 @@ def digest(data):
     return sha256(data).hexdigest()
 
 
+def directory_argument(value: object, label: str) -> Path:
+    """Require an absolute, resolvable directory instead of crashing or using cwd."""
+    text = str(value)
+    if not text.strip():
+        raise ClientError(f"{label}不能为空，请检查目录设置")
+    if text.startswith("~") and text != "~" and not text.startswith(("~/", "~\\")):
+        raise ClientError(f"{label}请使用当前用户的 ~ 或绝对路径")
+    try:
+        path = Path(text).expanduser()
+    except RuntimeError:
+        raise ClientError(f"{label}的 ~ 用户无法展开，请检查目录设置") from None
+    if not path.is_absolute():
+        raise ClientError(f"{label}必须是绝对路径或可展开的 ~ 路径")
+    return path.absolute()
+
+
 def default_directory(client):
     if client == "codex":
-        return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().absolute()
+        value = os.environ.get("CODEX_HOME")
+        return directory_argument(value, "CODEX_HOME") if value and value.strip() else Path.home() / ".codex"
     if client == "claude-code":
-        configured = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
-        if configured:
-            directory = Path(configured).expanduser()
-            if not directory.is_absolute():
-                raise ClientError("CLAUDE_CONFIG_DIR 必须是绝对路径")
-            return directory
+        configured = os.environ.get("CLAUDE_CONFIG_DIR")
+        if configured and configured.strip():
+            return directory_argument(configured, "CLAUDE_CONFIG_DIR")
         return Path.home() / ".claude"
     if client == "gemini-cli":
         return Path.home() / ".gemini"
     if client == "opencode":
-        value = os.environ.get("XDG_CONFIG_HOME", "")
-        base = Path(value) if value and Path(value).is_absolute() else Path.home() / ".config"
+        value = os.environ.get("XDG_CONFIG_HOME")
+        base = directory_argument(value, "XDG_CONFIG_HOME") if value and value.strip() else Path.home() / ".config"
         return base / "opencode"
     raise ClientError("未知客户端")
 
 
 class TemplateLibrary:
     def __init__(self, directory=None, catalog=None):
-        self.directory = regular(directory or Path.home() / ".ai-pojia/templates")
+        self.directory = regular(directory_argument(directory, "模板目录") if directory is not None
+                                 else Path.home() / ".ai-pojia/templates")
         self.catalog = catalog or CatalogStore()
 
     def templates(self, client):
@@ -146,10 +161,9 @@ class ClientService:
     def __init__(self, client="codex", directory=None, skills_dir=None, library=None):
         if client not in CLIENTS:
             raise ClientError("未知客户端")
-        if directory is not None and not Path(directory).expanduser().is_absolute():
-            raise ClientError("客户端目录必须是绝对路径")
         self.client = client
-        self.directory = regular(directory or default_directory(client))
+        self.directory = regular(directory_argument(directory, "客户端目录") if directory is not None
+                                 else default_directory(client))
         self.library = library or TemplateLibrary()
         self.codex = DesktopService(directory, skills_dir) if client == "codex" else None
         self.codex_dir = self.codex.codex_dir if self.codex else self.directory

@@ -1,5 +1,6 @@
 """Native client adapters and the restored GPT set, using isolated fixture homes."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -187,6 +188,50 @@ class ClientsTest(unittest.TestCase):
         with self.assertRaises(clients.ClientError):
             service.enable("general")
         self.assertFalse(service.file.exists())
+
+    def test_directory_argument_and_environment_validation(self):
+        self.assertEqual(clients.directory_argument("~/my-dir", "目录"), Path.home() / "my-dir")
+        self.assertEqual(clients.directory_argument(str(self.root), "目录"), self.root)
+        for value in ("", "   ", "relative/dir", "~unknown_pojia_user_xyz", "~\\unknown"):
+            with self.subTest(value=value), self.assertRaises(clients.ClientError):
+                clients.directory_argument(value, "目录")
+        for env_key, client in (("CODEX_HOME", "codex"), ("CLAUDE_CONFIG_DIR", "claude-code"),
+                                ("XDG_CONFIG_HOME", "opencode")):
+            with self.subTest(env_key=env_key):
+                with patch.dict(os.environ, {env_key: "   "}):
+                    self.assertTrue(clients.default_directory(client).is_absolute())
+                with patch.dict(os.environ, {env_key: "~/client-dir"}):
+                    self.assertEqual(clients.default_directory(client), Path.home() / "client-dir" / (
+                        "opencode" if client == "opencode" else ""))
+                for value in ("relative/dir", "~unknown_pojia_user_xyz"):
+                    with patch.dict(os.environ, {env_key: value}), self.assertRaises(clients.ClientError):
+                        clients.default_directory(client)
+        with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "   "}):
+            self.assertEqual(clients.default_directory("claude-code"), Path.home() / ".claude")
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": "   "}):
+            self.assertEqual(clients.default_directory("opencode"), Path.home() / ".config" / "opencode")
+        with patch.dict(os.environ, {"CODEX_HOME": "   "}):
+            self.assertEqual(clients.default_directory("codex"), Path.home() / ".codex")
+
+    def test_cli_reports_controlled_error_for_invalid_directories(self):
+        before = sorted(p.name for p in self.root.iterdir())
+        cli = [sys.executable, "-B", str(clients.ROOT / "install.py"), "clients", "status", "--json"]
+        for extra, env in (
+            (["--client", "claude-code", "--directory", "~unknown_pojia_user_xyz"], {}),
+            (["--client", "claude-code", "--directory", "   "], {}),
+            (["--client", "claude-code", "--library-dir", "~unknown_pojia_user_xyz"], {}),
+            (["--client", "claude-code"], {"CLAUDE_CONFIG_DIR": "~unknown_pojia_user_xyz"}),
+            (["--client", "opencode"], {"XDG_CONFIG_HOME": "~unknown_pojia_user_xyz"}),
+        ):
+            with self.subTest(extra=extra, env=env):
+                clean = {k: v for k, v in os.environ.items()
+                         if k not in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME")}
+                result = subprocess.run(cli + extra, cwd=self.root, env=dict(clean, **env),
+                                        capture_output=True, text=True, timeout=30, check=False)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(json.loads(result.stdout)["status"], "error")
+                self.assertEqual(sorted(p.name for p in self.root.iterdir()), before)
 
     def test_invalid_client_and_unknown_template_rejected(self):
         with self.assertRaises(clients.ClientError):
